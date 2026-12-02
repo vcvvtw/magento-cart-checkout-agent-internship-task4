@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import tempfile
 import time
 import urllib.request
@@ -110,7 +111,9 @@ PAGE_SIGNALS_JS = """
     lower.includes('requirejs-config') ||
     lower.includes('mage/cookies') ||
     lower.includes('data-mage-init') ||
-    lower.includes('/checkout/cart')
+    lower.includes('text/x-magento-init') ||
+    typeof window.hyva !== 'undefined' ||
+    (lower.includes('/static/version') && lower.includes('/frontend/'))
   ) {
     platform = 'magento';
   } else if (
@@ -141,13 +144,15 @@ PAGE_SIGNALS_JS = """
     platform = 'jtl';
   }
 
+  const isCartOnlyPath = new RegExp('/checkout/cart(?:/|$)', 'i').test(window.location.pathname);
   const hasDeliveryForm = Boolean(
     document.querySelector(
       '#checkout-step-shipping, #co-shipping-form, #shipping-new-address-form, ' +
       '.checkout-shipping-address, form[data-role="email-with-possible-login"], ' +
-      'input[name="street[0]"], input[name="shipping_address[street]"], ' +
-      'input[autocomplete="shipping street-address"]'
-    )
+      '#hyva-checkout-main, input[name="street[0]"], input[name="street.0"], ' +
+      'input[name="shipping_address[street]"], input[autocomplete="shipping street-address"]'
+    ) ||
+    (!isCartOnlyPath && document.querySelector('input[name*="street" i]') && document.querySelector('input[name*="postcode" i], input[name*="zip" i], input[name*="city" i]'))
   );
 
   return {
@@ -165,6 +170,7 @@ SCROLL_DELIVERY_FORM_JS = """
 (() => {
   const selectors = [
     '#checkout-step-shipping',
+    '#hyva-checkout-main',
     '#shipping',
     'form[data-role="email-with-possible-login"]',
     '#co-shipping-form',
@@ -172,6 +178,8 @@ SCROLL_DELIVERY_FORM_JS = """
     '#shipping-new-address-form',
     '#customer-email',
     'input[name="street[0]"]',
+    'input[name="street.0"]',
+    'input[name*="street" i]',
     'input[name="postcode"]'
   ];
   let bestTop = null;
@@ -528,6 +536,43 @@ def parse_agent_summary(final_text: str | None) -> dict[str, Any]:
     return {}
 
 
+def _is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+    """Check whether a local TCP port is occupied or cannot be bound."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, port))
+            return False
+        except OSError:
+            return True
+
+
+def _find_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def resolve_cdp_port(requested_port: int, *, force_free: bool = False) -> int:
+    """Return requested_port if available, or an ephemeral free localhost port."""
+    if requested_port <= 0 or force_free:
+        return _find_free_port()
+    if _is_port_in_use(requested_port):
+        fallback = _find_free_port()
+        log.warning("CDP port %d is already in use; using free port %d instead", requested_port, fallback)
+        return fallback
+    return requested_port
+
+
+def is_cdp_alive(cdp_url: str | None, timeout_s: float = 1.5) -> bool:
+    if not cdp_url:
+        return False
+    try:
+        with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/version", timeout=timeout_s) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 async def _wait_for_cdp(port: int, timeout_s: float = 30.0) -> str:
     cdp_url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + timeout_s
@@ -681,6 +726,56 @@ def build_llm(choice: str, model_override: str | None, api_key: str | None) -> t
     return ChatBrowserUse(model_override or "bu-4.0", api_key=api_key), provider
 
 
+_UNKNOWN_PLATFORM_VALUES = frozenset(
+    {"", "none", "null", "n/a", "na", "unknown", "undetected", "error", "timeout", "unavailable", "failed", "cloudflare"}
+)
+_KNOWN_PLATFORMS = (
+    "shopify",
+    "woocommerce",
+    "shopware",
+    "prestashop",
+    "jtl",
+    "oxid",
+    "opencart",
+    "bigcommerce",
+    "spryker",
+    "typo3",
+    "wix",
+    "squarespace",
+)
+
+
+def normalize_platform(raw: Any) -> str | None:
+    if not raw:
+        return None
+    lower = " ".join(str(raw).strip().lower().split())
+    if lower in _UNKNOWN_PLATFORM_VALUES:
+        return None
+    if "magento" in lower or "adobe commerce" in lower:
+        return "magento"
+    for candidate in _KNOWN_PLATFORMS:
+        if re.search(rf"\b{re.escape(candidate)}\b", lower) or f"{candidate}-" in lower:
+            return candidate
+    if any(tok in lower for tok in ("error", "crash", "unknown", "failed", "refused", "gone")):
+        return None
+    return lower[:40] if len(lower) <= 40 else None
+
+
+def _is_browser_connection_error(agent_error: str | None, final_result: str | None = None) -> bool:
+    combined = f"{agent_error or ''}\n{final_result or ''}".lower()
+    markers = (
+        "the browser is gone",
+        "browserconnectionlost",
+        "winerror 1225",
+        "cdp ws handshake failed",
+        "connection refused",
+        "econnrefused",
+        "browser has been closed",
+        "target page, context or browser has been closed",
+    )
+    return any(m in combined for m in markers)
+
+
 def classify_url_outcome(
     *,
     agent_status: str,
@@ -693,9 +788,9 @@ def classify_url_outcome(
     summary = parse_agent_summary(final_result)
     text_lower = (final_result or "").lower()
 
-    platform = inspection.get("platform") or (
-        str(summary["platform"]).strip().lower() if summary.get("platform") else None
-    )
+    inspected_platform = normalize_platform(inspection.get("platform"))
+    summary_platform = normalize_platform(summary.get("platform"))
+    platform = inspected_platform or summary_platform
 
     cf_markers = list(inspection.get("cloudflare_markers") or [])
     if "cloudflare" in summary:
@@ -726,6 +821,9 @@ def classify_url_outcome(
         text_lower,
     ) and "no captcha" not in text_lower:
         return "blocked", platform, False, None
+
+    if inspected_platform is None and _is_browser_connection_error(agent_error, final_result):
+        return "failed", platform, False, None
 
     if platform and platform != "magento":
         return "platform_mismatch", platform, False, None
@@ -770,27 +868,46 @@ def _extract_run_metrics(res: Any) -> dict[str, Any]:
     }
 
 
-async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
-    ensure_httpx2_brotli_compat()
-    urls = load_urls(args.urls)
-    if not urls:
-        raise ValueError(f"No URLs found in {args.urls}")
+def _merge_run_metrics(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, Any]:
+    if prev.get("steps") is None and prev.get("cost_usd") is None and not prev.get("usage"):
+        return curr
+    merged_usage: dict[str, int] = {}
+    for src in (prev.get("usage") or {}, curr.get("usage") or {}):
+        for k, v in src.items():
+            if isinstance(v, (int, float)):
+                merged_usage[k] = merged_usage.get(k, 0) + int(v)
+    dur_total = (prev.get("duration_s") or 0.0) + (curr.get("duration_s") or 0.0)
+    cost_total = (prev.get("cost_usd") or 0.0) + (curr.get("cost_usd") or 0.0)
+    return {
+        "steps": curr.get("steps") if curr.get("steps") is not None else prev.get("steps"),
+        "duration_s": round(dur_total, 1) if dur_total else curr.get("duration_s"),
+        "usage": merged_usage or None,
+        "cost_usd": round(cost_total, 6) if (prev.get("cost_usd") is not None or curr.get("cost_usd") is not None) else None,
+    }
 
-    llm, _provider = build_llm(args.llm, args.model, args.api_key)
 
-    screenshot_dir = Path(args.screenshot_dir)
-    output_path = Path(args.output)
-
+async def _launch_browser_session(
+    playwright: Any,
+    args: argparse.Namespace,
+    *,
+    force_free_port: bool = False,
+) -> dict[str, Any]:
     temp_profile_dir: str | None = None
     profile_dir = args.profile_dir
     if not profile_dir:
         temp_profile_dir = tempfile.mkdtemp(prefix="magento_cdp_profile_")
         profile_dir = temp_profile_dir
 
+    port = resolve_cdp_port(args.cdp_port, force_free=force_free_port)
     launch_args = [
-        f"--remote-debugging-port={args.cdp_port}",
+        f"--remote-debugging-port={port}",
         "--remote-allow-origins=*",
         "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
     ]
     launch_kwargs: dict[str, Any] = {
         "headless": args.headless,
@@ -809,54 +926,151 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
         launch_kwargs["proxy"] = proxy_cfg
 
     cookies = load_cookies(args.cookies)
+    context = await playwright.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+    try:
+        if args.stealth_js:
+            await context.add_init_script(STEALTH_INIT_JS)
+        if cookies:
+            await context.add_cookies(cookies)
+
+        cdp_url = await _wait_for_cdp(port, timeout_s=30.0)
+        bu_browser = Browser(cdp_url=cdp_url, keep_alive=True)
+        return {
+            "context": context,
+            "bu_browser": bu_browser,
+            "cdp_url": cdp_url,
+            "port": port,
+            "temp_profile_dir": temp_profile_dir,
+        }
+    except Exception:
+        try:
+            await context.close()
+        except Exception:
+            pass
+        if temp_profile_dir:
+            shutil.rmtree(temp_profile_dir, ignore_errors=True)
+        raise
+
+
+async def _close_browser_session(session: dict[str, Any] | None) -> None:
+    if not session:
+        return
+    set_runtime_context(None, None)
+    bu_browser = session.get("bu_browser")
+    if bu_browser is not None:
+        try:
+            await bu_browser.stop()
+        except Exception as exc:
+            log.debug("Browser-Use stop error: %s", exc)
+    context = session.get("context")
+    if context is not None:
+        try:
+            await context.close()
+        except Exception as exc:
+            log.debug("Playwright context close error: %s", exc)
+    temp_profile_dir = session.get("temp_profile_dir")
+    if temp_profile_dir:
+        shutil.rmtree(temp_profile_dir, ignore_errors=True)
+
+
+async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
+    ensure_httpx2_brotli_compat()
+    urls = load_urls(args.urls)
+    if not urls:
+        raise ValueError(f"No URLs found in {args.urls}")
+
+    llm, _provider = build_llm(args.llm, args.model, args.api_key)
+
+    screenshot_dir = Path(args.screenshot_dir)
+    output_path = Path(args.output)
     results: list[dict[str, Any]] = []
 
     async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
-        bu_browser: Browser | None = None
+        session = await _launch_browser_session(p, args)
         try:
-            if args.stealth_js:
-                await context.add_init_script(STEALTH_INIT_JS)
-            if cookies:
-                await context.add_cookies(cookies)
-
-            cdp_url = await _wait_for_cdp(args.cdp_port, timeout_s=30.0)
-            bu_browser = Browser(cdp_url=cdp_url, keep_alive=True)
-
             for idx, target_url in enumerate(urls, start=1):
-                log.info("[%d/%d] Processing %s", idx, len(urls), target_url)
-                set_runtime_context(cdp_url, target_url)
+                if idx > 1 and not is_cdp_alive(session["cdp_url"]):
+                    log.warning(
+                        "[%d/%d] CDP endpoint %s is unreachable; relaunching browser",
+                        idx,
+                        len(urls),
+                        session["cdp_url"],
+                    )
+                    await _close_browser_session(session)
+                    session = await _launch_browser_session(p, args, force_free_port=True)
 
-                agent = Agent(
-                    task=build_task_prompt(target_url),
-                    llm=llm,
-                    browser=bu_browser,
-                    tools=tools,
-                    mode="ultrafast",
-                    judge=False,
-                )
+                log.info("[%d/%d] Processing %s (CDP %s)", idx, len(urls), target_url, session["cdp_url"])
 
                 agent_error: str | None = None
                 agent_status = "error"
                 agent_success: bool | None = None
                 final_result: str | None = None
                 metrics: dict[str, Any] = {"steps": None, "duration_s": None, "usage": None, "cost_usd": None}
-                try:
-                    res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
-                    agent_status = res.status
-                    agent_success = res.success
-                    agent_error = res.error
-                    final_result = res.final_result()
-                    metrics = _extract_run_metrics(res)
-                except Exception as exc:
-                    agent_error = f"{type(exc).__name__}: {exc}"
-                    log.exception("Agent run failed for %s", target_url)
+
+                for attempt in range(1, 3):
+                    set_runtime_context(session["cdp_url"], target_url)
+                    agent = Agent(
+                        task=build_task_prompt(target_url),
+                        llm=llm,
+                        browser=session["bu_browser"],
+                        tools=tools,
+                        mode="ultrafast",
+                        judge=False,
+                    )
+                    attempt_error: str | None = None
+                    attempt_status = "error"
+                    attempt_success: bool | None = None
+                    attempt_final: str | None = None
+                    attempt_metrics: dict[str, Any] = {"steps": None, "duration_s": None, "usage": None, "cost_usd": None}
+                    try:
+                        res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
+                        attempt_status = res.status
+                        attempt_success = res.success
+                        attempt_error = res.error
+                        attempt_final = res.final_result()
+                        attempt_metrics = _extract_run_metrics(res)
+                    except Exception as exc:
+                        attempt_error = f"{type(exc).__name__}: {exc}"
+                        log.exception("Agent run failed for %s", target_url)
+
+                    agent_error = attempt_error
+                    agent_status = attempt_status
+                    agent_success = attempt_success
+                    final_result = attempt_final
+                    metrics = _merge_run_metrics(metrics, attempt_metrics)
+
+                    browser_lost = _is_browser_connection_error(attempt_error, attempt_final) or not is_cdp_alive(
+                        session["cdp_url"]
+                    )
+                    if attempt == 1 and browser_lost:
+                        log.warning(
+                            "[%d/%d] Browser connection dropped on %s; relaunching and retrying once",
+                            idx,
+                            len(urls),
+                            target_url,
+                        )
+                        await _close_browser_session(session)
+                        session = await _launch_browser_session(p, args, force_free_port=True)
+                        continue
+                    break
 
                 shot_path = screenshot_dir / make_screenshot_filename(idx, target_url)
-                try:
-                    inspection = await inspect_site_over_cdp(cdp_url, target_url, screenshot_path=shot_path)
-                except Exception as exc:
-                    log.warning("Post-run CDP inspection failed for %s: %s", target_url, exc)
+                if is_cdp_alive(session["cdp_url"]):
+                    try:
+                        inspection = await inspect_site_over_cdp(
+                            session["cdp_url"], target_url, screenshot_path=shot_path
+                        )
+                    except Exception as exc:
+                        log.warning("Post-run CDP inspection failed for %s: %s", target_url, exc)
+                        inspection = {
+                            "cart": normalize_magento_cart({"found": False}),
+                            "platform": None,
+                            "cloudflare_markers": [],
+                            "checkout_reached": False,
+                            "screenshot": None,
+                        }
+                else:
+                    log.warning("Skipping post-run inspection for %s because CDP is unavailable", target_url)
                     inspection = {
                         "cart": normalize_magento_cart({"found": False}),
                         "platform": None,
@@ -913,18 +1127,7 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                     log.info("Stopping early due to --stop-on-success.")
                     break
         finally:
-            set_runtime_context(None, None)
-            if bu_browser is not None:
-                try:
-                    await bu_browser.stop()
-                except Exception as exc:
-                    log.debug("Browser-Use stop error: %s", exc)
-            try:
-                await context.close()
-            except Exception as exc:
-                log.debug("Playwright context close error: %s", exc)
-            if temp_profile_dir:
-                shutil.rmtree(temp_profile_dir, ignore_errors=True)
+            await _close_browser_session(session)
 
     output_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     return results

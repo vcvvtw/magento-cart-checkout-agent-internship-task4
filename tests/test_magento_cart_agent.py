@@ -210,6 +210,7 @@ class TestMagentoCartAgent(unittest.TestCase):
             with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"}, clear=False), \
                  patch.object(agent_mod, "async_playwright", return_value=fake_pw_cm), \
                  patch.object(agent_mod, "_wait_for_cdp", new=AsyncMock(return_value="http://127.0.0.1:9222")), \
+                 patch.object(agent_mod, "is_cdp_alive", return_value=True), \
                  patch.object(agent_mod, "Browser", return_value=fake_bu_browser), \
                  patch.object(agent_mod, "Agent", fake_agent_cls), \
                  patch.object(agent_mod, "inspect_site_over_cdp", new=AsyncMock(return_value=fake_inspection)):
@@ -288,6 +289,98 @@ class TestMagentoCartAgent(unittest.TestCase):
         self.assertEqual(m["cost_usd"], 0.004215)
         self.assertEqual(m["usage"]["input"], 12000)
         self.assertEqual(m["usage"]["cache_read"], 9000)
+
+    def test_normalize_platform_and_magento_variant_not_platform_mismatch(self):
+        self.assertEqual(agent_mod.normalize_platform("Magento 2 (Smartwave Porto child theme)"), "magento")
+        self.assertEqual(agent_mod.normalize_platform("Adobe Commerce 2.4"), "magento")
+        self.assertEqual(agent_mod.normalize_platform("Shopware 6.5 Storefront"), "shopware")
+        self.assertIsNone(agent_mod.normalize_platform("unknown (timeout)"))
+
+        status, platform, cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result='{"platform": "Magento 2 (Smartwave Porto child theme)", "cloudflare": false, "notes": "BrowserConnectionLost; WinError 1225"}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": None,
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(status, "failed")
+        self.assertEqual(platform, "magento")
+        self.assertFalse(cf)
+
+    def test_run_batch_relaunches_browser_on_cdp_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            urls_path = Path(tmp) / "urls.txt"
+            urls_path.write_text("shop1.de\nshop2.de\n", encoding="utf-8")
+            out_path = Path(tmp) / "res.json"
+
+            crashed_res = MagicMock(
+                status="error",
+                success=False,
+                error="The browser is gone: CDP WS handshake failed: [WinError 1225]",
+                steps=8,
+                duration_s=30.0,
+                cost_usd=0.002,
+                usage={"input": 1000, "output": 100, "requests": 8},
+            )
+            crashed_res.final_result.return_value = None
+
+            ok_res = MagicMock(
+                status="completed",
+                success=True,
+                error=None,
+                steps=12,
+                duration_s=25.0,
+                cost_usd=0.003,
+                usage={"input": 2000, "output": 200, "requests": 12},
+            )
+            ok_res.final_result.return_value = '{"platform": "magento", "cloudflare": false}'
+
+            fake_agent_cls = MagicMock()
+            fake_agent_cls.return_value.run = AsyncMock(side_effect=[crashed_res, ok_res, ok_res])
+
+            fake_context_1 = AsyncMock()
+            fake_context_2 = AsyncMock()
+            fake_pw = MagicMock()
+            fake_pw.chromium.launch_persistent_context = AsyncMock(side_effect=[fake_context_1, fake_context_2])
+            fake_pw_cm = MagicMock()
+            fake_pw_cm.__aenter__ = AsyncMock(return_value=fake_pw)
+            fake_pw_cm.__aexit__ = AsyncMock(return_value=False)
+
+            fake_bu_browser = AsyncMock()
+            fake_inspection = {
+                "cart": agent_mod.normalize_magento_cart(
+                    {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "SKU-1"}], "subtotalAmount": 19.9}}
+                ),
+                "platform": "magento",
+                "cloudflare_markers": [],
+                "checkout_reached": True,
+                "screenshot": str(Path(tmp) / "checkout.png"),
+            }
+
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"}, clear=False), \
+                 patch.object(agent_mod, "async_playwright", return_value=fake_pw_cm), \
+                 patch.object(agent_mod, "_wait_for_cdp", new=AsyncMock(side_effect=["http://127.0.0.1:9222", "http://127.0.0.1:50001"])), \
+                 patch.object(agent_mod, "is_cdp_alive", side_effect=[False, True, True, True, True]), \
+                 patch.object(agent_mod, "Browser", return_value=fake_bu_browser), \
+                 patch.object(agent_mod, "Agent", fake_agent_cls), \
+                 patch.object(agent_mod, "inspect_site_over_cdp", new=AsyncMock(return_value=fake_inspection)):
+                args = agent_mod.parse_args(
+                    ["--urls", str(urls_path), "--output", str(out_path), "--screenshot-dir", tmp, "--headless"]
+                )
+                results = asyncio.run(agent_mod.run_batch(args))
+
+            self.assertEqual(len(results), 2)
+            self.assertEqual(results[0]["status"], "ok")
+            self.assertEqual(results[1]["status"], "ok")
+            self.assertEqual(fake_pw.chromium.launch_persistent_context.call_count, 2)
+            self.assertEqual(results[0]["usage"]["input"], 3000)
+            self.assertEqual(results[0]["cost_usd"], 0.005)
 
 
 if __name__ == "__main__":

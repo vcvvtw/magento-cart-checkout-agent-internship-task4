@@ -1,0 +1,7 @@
+# Sample shop URLs (bare domains and full URLs supported)
+rupp-onlineshop.de
+samenfest.de
+schmuckshopping.de
+senso-care.de
+schoen-und-wieder.de
+semilac.de

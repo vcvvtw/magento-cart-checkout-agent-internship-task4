@@ -1,0 +1,259 @@
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import magento_cart_agent as agent_mod
+
+
+class _FakePage:
+    def __init__(self, url: str, eval_result):
+        self.url = url
+        self._eval_result = eval_result
+
+    async def evaluate(self, _expr: str):
+        if isinstance(self._eval_result, Exception):
+            raise self._eval_result
+        return self._eval_result
+
+
+class TestMagentoCartAgent(unittest.TestCase):
+    def test_normalize_and_load_urls(self):
+        self.assertEqual(agent_mod.normalize_url("samenfest.de"), "https://samenfest.de")
+        self.assertEqual(agent_mod.normalize_url("https://shop.de/p"), "https://shop.de/p")
+        self.assertEqual(agent_mod.normalize_url("http://shop.de"), "http://shop.de")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "urls.txt"
+            p.write_text("# comment\n\n  rupp-onlineshop.de \nhttps://semilac.de\n", encoding="utf-8-sig")
+            self.assertEqual(
+                agent_mod.load_urls(p),
+                ["https://rupp-onlineshop.de", "https://semilac.de"],
+            )
+
+    def test_hosts_match_scoping(self):
+        self.assertTrue(agent_mod.hosts_match("https://www.samenfest.de/checkout/", "https://samenfest.de"))
+        self.assertTrue(agent_mod.hosts_match("https://shop.samenfest.de/cart", "https://www.samenfest.de"))
+        self.assertFalse(agent_mod.hosts_match("https://rupp-onlineshop.de/checkout/", "https://samenfest.de"))
+        self.assertFalse(agent_mod.hosts_match("about:blank", "https://samenfest.de"))
+
+    def test_parse_proxy(self):
+        self.assertIsNone(agent_mod.parse_proxy(None))
+        self.assertEqual(
+            agent_mod.parse_proxy("http://alice:secret@127.0.0.1:8888"),
+            {"server": "http://127.0.0.1:8888", "username": "alice", "password": "secret"},
+        )
+        self.assertEqual(
+            agent_mod.parse_proxy("socks5://10.0.0.1:1080"),
+            {"server": "socks5://10.0.0.1:1080"},
+        )
+
+    def test_load_cookies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cookies.json"
+            p.write_text(
+                json.dumps({"cookies": [{"name": "sid", "value": "123", "domain": ".shop.de", "sameSite": "lax"}]}),
+                encoding="utf-8",
+            )
+            cookies = agent_mod.load_cookies(p)
+            self.assertEqual(len(cookies), 1)
+            self.assertEqual(cookies[0]["sameSite"], "Lax")
+
+    def test_normalize_magento_cart(self):
+        empty = agent_mod.normalize_magento_cart({"found": False})
+        self.assertFalse(empty["in_cart"])
+        self.assertEqual(empty["summary_count"], 0)
+        self.assertFalse(empty["found"])
+
+        full = agent_mod.normalize_magento_cart(
+            {
+                "found": True,
+                "cart": {
+                    "summary_count": 2,
+                    "subtotalAmount": 39.8,
+                    "items": [{"product_sku": "SKU-1"}, {"sku": "SKU-2"}],
+                },
+            }
+        )
+        self.assertTrue(full["in_cart"])
+        self.assertEqual(full["summary_count"], 2)
+        self.assertEqual(full["items_count"], 2)
+        self.assertEqual(full["subtotal"], 39.8)
+        self.assertEqual(full["skus"], ["SKU-1", "SKU-2"])
+
+    def test_read_cart_from_pages_ignores_stale_previous_domain_tab(self):
+        stale_tab = _FakePage(
+            "https://www.rupp-onlineshop.de/checkout/",
+            {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "OLD"}], "subtotalAmount": 12.0}},
+        )
+        current_tab = _FakePage("https://schoen-und-wieder.de/", {"found": False})
+        cart = asyncio.run(agent_mod._read_cart_from_pages([stale_tab, current_tab], "https://schoen-und-wieder.de"))
+        self.assertFalse(cart["in_cart"])
+        self.assertFalse(cart["found"])
+
+    def test_score_checkout_candidate_and_filename(self):
+        self.assertLess(
+            agent_mod.score_checkout_candidate("https://www.samenfest.de/checkout/cart/", "https://samenfest.de"),
+            agent_mod.score_checkout_candidate("https://www.samenfest.de/checkout/#shipping", "https://samenfest.de", True),
+        )
+        self.assertEqual(
+            agent_mod.make_screenshot_filename(2, "https://www.rupp-onlineshop.de/"),
+            "02_www.rupp-onlineshop.de.png",
+        )
+
+    def test_classify_outcome_does_not_trust_false_agent_success(self):
+        status, platform, cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=True,
+            agent_error=None,
+            final_result='{"platform": "magento"}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": True, "cart": {"summary_count": 0, "items": []}}),
+                "platform": "magento",
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(status, "failed")
+        self.assertEqual(platform, "magento")
+        self.assertFalse(cf)
+
+    def test_classify_outcome_cloudflare_and_non_magento(self):
+        st_cf, _plat, cf, marker = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result="blocked by Cloudflare",
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": None,
+                "cloudflare_markers": ["title:Just a moment..."],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(st_cf, "blocked_cloudflare")
+        self.assertTrue(cf)
+        self.assertIn("Just a moment", marker)
+
+        st_shop, plat_shop, cf_shop, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result='{"platform": "shopify", "cloudflare": false}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": "shopify",
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(st_shop, "platform_mismatch")
+        self.assertEqual(plat_shop, "shopify")
+        self.assertFalse(cf_shop)
+
+    def test_env_file_loads_before_argparse_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "custom.env"
+            env_file.write_text(
+                "DEEPSEEK_API_KEY=sk-test-123\nMAGENTO_CDP_PORT=9333\nMAGENTO_CHANNEL=msedge\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                args = agent_mod.parse_args(["--env-file", str(env_file), "--urls", "urls.txt"])
+                self.assertEqual(args.cdp_port, 9333)
+                self.assertEqual(args.channel, "msedge")
+                llm, provider = agent_mod.build_llm(args.llm, args.model, args.api_key)
+                self.assertEqual(provider, "deepseek")
+                self.assertEqual(llm, "deepseek:deepseek-flash")
+
+    def test_run_batch_stop_on_success_and_default_all_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            urls_path = Path(tmp) / "urls.txt"
+            urls_path.write_text("shop1.de\nshop2.de\n", encoding="utf-8")
+            out_all = Path(tmp) / "all.json"
+            out_stop = Path(tmp) / "stop.json"
+
+            fake_res = MagicMock(status="completed", success=True, error=None)
+            fake_res.final_result.return_value = '{"platform": "magento", "cloudflare": false}'
+            fake_agent_cls = MagicMock()
+            fake_agent_cls.return_value.run = AsyncMock(return_value=fake_res)
+
+            fake_context = AsyncMock()
+            fake_pw = MagicMock()
+            fake_pw.chromium.launch_persistent_context = AsyncMock(return_value=fake_context)
+            fake_pw_cm = MagicMock()
+            fake_pw_cm.__aenter__ = AsyncMock(return_value=fake_pw)
+            fake_pw_cm.__aexit__ = AsyncMock(return_value=False)
+
+            fake_bu_browser = AsyncMock()
+            fake_inspection = {
+                "cart": agent_mod.normalize_magento_cart(
+                    {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "X"}], "subtotalAmount": 10.0}}
+                ),
+                "platform": "magento",
+                "cloudflare_markers": [],
+                "checkout_reached": True,
+                "screenshot": str(Path(tmp) / "01_shop1.de.png"),
+            }
+
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"}, clear=False), \
+                 patch.object(agent_mod, "async_playwright", return_value=fake_pw_cm), \
+                 patch.object(agent_mod, "_wait_for_cdp", new=AsyncMock(return_value="http://127.0.0.1:9222")), \
+                 patch.object(agent_mod, "Browser", return_value=fake_bu_browser), \
+                 patch.object(agent_mod, "Agent", fake_agent_cls), \
+                 patch.object(agent_mod, "inspect_site_over_cdp", new=AsyncMock(return_value=fake_inspection)):
+                args_all = agent_mod.parse_args(
+                    ["--urls", str(urls_path), "--output", str(out_all), "--screenshot-dir", tmp, "--headless"]
+                )
+                res_all = asyncio.run(agent_mod.run_batch(args_all))
+                self.assertEqual(len(res_all), 2)
+
+                args_stop = agent_mod.parse_args(
+                    ["--urls", str(urls_path), "--output", str(out_stop), "--screenshot-dir", tmp, "--headless", "--stop-on-success"]
+                )
+                res_stop = asyncio.run(agent_mod.run_batch(args_stop))
+                self.assertEqual(len(res_stop), 1)
+                self.assertEqual(res_stop[0]["status"], "ok")
+
+    def test_httpx2_brotli_compat_handles_compressed_payload(self):
+        import brotli
+        import httpx2._decoders as decoders
+
+        agent_mod.ensure_httpx2_brotli_compat()
+        dec = decoders.BrotliDecoder()
+        sample = b'{"ok": true, "message": "deepseek response"}'
+        decoded = b"".join(dec.decode(brotli.compress(sample)))
+        self.assertEqual(decoded, sample)
+
+    def test_classify_outcome_no_captcha_does_not_false_trigger_blocked(self):
+        st, plat, cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result='{"platform": "shopify", "cloudflare": false, "notes": "no captcha observed"}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": "shopify",
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(st, "platform_mismatch")
+        self.assertEqual(plat, "shopify")
+        self.assertFalse(cf)
+
+
+if __name__ == "__main__":
+    unittest.main()

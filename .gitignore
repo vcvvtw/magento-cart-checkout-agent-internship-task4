@@ -1,0 +1,25 @@
+# Secrets
+.env
+
+# Generated artifacts and results
+checkout_screenshots/
+results.json
+*_results.json
+results*.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS / IDE
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

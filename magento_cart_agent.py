@@ -131,6 +131,7 @@ PAGE_SIGNALS_JS = """
     platform = 'woocommerce';
   } else if (
     typeof window.shopware !== 'undefined' ||
+    typeof window.Shopware !== 'undefined' ||
     lower.includes('window.shopware') ||
     lower.includes('sw-cms-') ||
     lower.includes('shopware-storefront') ||

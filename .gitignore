@@ -3,6 +3,7 @@
 
 # Generated artifacts and results
 checkout_screenshots/
+*_screenshots/
 results.json
 *_results.json
 results*.json

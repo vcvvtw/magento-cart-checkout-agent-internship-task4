@@ -50,7 +50,7 @@ Important CLI flags (mirrored via `MAGENTO_*` environment variables and `.env`):
 - `--urls` (`MAGENTO_URLS`) — path to plain-text URL list (ignores blank lines and `#` comments; bare domains get `https://`)
 - `--env-file` — `.env` path loaded before CLI defaults
 - `--llm` / `--model` / `--api-key` — provider selection (`auto`, `deepseek`, `openai`, `anthropic`, `google`, `browser-use`)
-- `--cdp-port` (`MAGENTO_CDP_PORT`, default `9222`) — Chromium remote debugging port
+- `--cdp-port` (`MAGENTO_CDP_PORT`, default `9222`) — Chromium remote debugging port (automatically picks a free localhost port if occupied)
 - `--profile-dir` / `--channel` / `--executable-path` / `--headless`
 - `--proxy` (`scheme://[user:pass@]host[:port]`) / `--user-agent` / `--cookies` / `--stealth-js` / `--no-stealth-js`
 - `--max-steps` / `--timeout` / `--stop-on-success` / `--screenshot-dir` / `--output` / `--balance`
@@ -63,5 +63,7 @@ Important CLI flags (mirrored via `MAGENTO_*` environment variables and `.env`):
 ## Tests
 
 ```bash
+python -m unittest discover -s tests -v
+# or, if pytest is installed:
 python -m pytest tests/ -v
 ```

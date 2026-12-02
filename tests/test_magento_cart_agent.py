@@ -181,7 +181,7 @@ class TestMagentoCartAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             urls_path = Path(tmp) / "urls.txt"
             urls_path.write_text("shop1.de\nshop2.de\n", encoding="utf-8")
-            out_all = Path(tmp) / "all.json"
+            out_all = Path(tmp) / "nested" / "all.json"
             out_stop = Path(tmp) / "stop.json"
 
             fake_res = MagicMock(status="completed", success=True, error=None)
@@ -219,6 +219,7 @@ class TestMagentoCartAgent(unittest.TestCase):
                 )
                 res_all = asyncio.run(agent_mod.run_batch(args_all))
                 self.assertEqual(len(res_all), 2)
+                self.assertTrue(out_all.is_file())
 
                 args_stop = agent_mod.parse_args(
                     ["--urls", str(urls_path), "--output", str(out_stop), "--screenshot-dir", tmp, "--headless", "--stop-on-success"]
@@ -381,6 +382,164 @@ class TestMagentoCartAgent(unittest.TestCase):
             self.assertEqual(fake_pw.chromium.launch_persistent_context.call_count, 2)
             self.assertEqual(results[0]["usage"]["input"], 3000)
             self.assertEqual(results[0]["cost_usd"], 0.005)
+
+    def test_parse_agent_summary_and_string_boolean_cloudflare(self):
+        parsed = agent_mod.parse_agent_summary(
+            'Notes: {"platform": "Shopware 6", "cloudflare": "false", "notes": "done"} | debug {trace}'
+        )
+        self.assertEqual(parsed["platform"], "Shopware 6")
+        self.assertEqual(parsed["cloudflare"], "false")
+
+        status, platform, cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result=json.dumps(parsed),
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": None,
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(status, "platform_mismatch")
+        self.assertEqual(platform, "shopware")
+        self.assertFalse(cf)
+
+        blk_status, _, blk_cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result='{"platform": "magento", "cloudflare": "false", "notes": "no captcha, sign in required"}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart({"found": False}),
+                "platform": "magento",
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": None,
+            },
+        )
+        self.assertEqual(blk_status, "blocked")
+        self.assertFalse(blk_cf)
+
+    def test_load_cookies_extension_format_and_empty_env_vars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cookies.json"
+            p.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "c1",
+                            "value": "v1",
+                            "domain": ".shop.de",
+                            "expirationDate": 1893456000.5,
+                            "hostOnly": False,
+                            "sameSite": "no_restriction",
+                        },
+                        {
+                            "name": "c2",
+                            "value": "v2",
+                            "domain": ".shop.de",
+                            "sameSite": "unspecified",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cookies = agent_mod.load_cookies(p)
+            self.assertEqual(len(cookies), 2)
+            self.assertNotIn("hostOnly", cookies[0])
+            self.assertNotIn("expirationDate", cookies[0])
+            self.assertEqual(cookies[0]["expires"], 1893456000.5)
+            self.assertEqual(cookies[0]["sameSite"], "None")
+            self.assertNotIn("sameSite", cookies[1])
+
+            with patch.dict(
+                os.environ,
+                {"MAGENTO_CDP_PORT": "", "MAGENTO_MAX_STEPS": " ", "MAGENTO_TIMEOUT": ""},
+                clear=True,
+            ):
+                args = agent_mod.parse_args(["--env-file", str(Path(tmp) / "missing.env")])
+                self.assertEqual(args.cdp_port, 9222)
+                self.assertEqual(args.max_steps, 35)
+                self.assertEqual(args.timeout, 300.0)
+
+    def test_cross_domain_redirect_and_stale_tab_isolation(self):
+        stale_tab = _FakePage(
+            "https://www.rupp-onlineshop.de/checkout/",
+            {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "OLD"}], "subtotalAmount": 12.0}},
+        )
+        cart_when_no_new_tab = asyncio.run(
+            agent_mod._read_cart_from_pages(
+                [stale_tab],
+                "https://schoen-und-wieder.de",
+                previous_urls=["https://rupp-onlineshop.de"],
+            )
+        )
+        self.assertFalse(cart_when_no_new_tab["in_cart"])
+
+        redirected_tab = _FakePage(
+            "https://new-brand-shop.de/checkout/#shipping",
+            {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "NEW-1"}], "subtotalAmount": 49.0}},
+        )
+        redirected_cart = asyncio.run(
+            agent_mod._read_cart_from_pages(
+                [stale_tab, redirected_tab],
+                "https://old-brand.de",
+                previous_urls=["https://rupp-onlineshop.de"],
+            )
+        )
+        self.assertTrue(redirected_cart["in_cart"])
+        self.assertEqual(redirected_cart["skus"], ["NEW-1"])
+
+    def test_verify_tool_error_and_screenshot_failure_resilience(self):
+        agent_mod.set_runtime_context("http://127.0.0.1:9222", "https://shop.de")
+        try:
+            with patch.object(agent_mod, "read_magento_cart_over_cdp", new=AsyncMock(side_effect=RuntimeError("cdp dropped"))):
+                payload = json.loads(asyncio.run(agent_mod.verify_magento_cart()))
+                self.assertFalse(payload["in_cart"])
+                self.assertIn("cdp dropped", payload["error"])
+        finally:
+            agent_mod.set_runtime_context(None, None)
+
+        page = MagicMock()
+        page.url = "https://shop.de/checkout/"
+        page.evaluate = AsyncMock(
+            side_effect=[
+                {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "SKU-9"}], "subtotalAmount": 29.0}},
+                {"url": "https://shop.de/checkout/", "platform": "magento", "cloudflare_markers": [], "has_delivery_form": True},
+                True,
+            ]
+        )
+        page.bring_to_front = AsyncMock()
+        page.screenshot = AsyncMock(side_effect=TimeoutError("font wait timeout"))
+
+        ctx = MagicMock()
+        ctx.pages = [page]
+        ctx.cookies = AsyncMock(return_value=[])
+        cdp_browser = MagicMock()
+        cdp_browser.contexts = [ctx]
+        cdp_browser.close = AsyncMock()
+
+        pw = MagicMock()
+        pw.chromium.connect_over_cdp = AsyncMock(return_value=cdp_browser)
+        pw_cm = MagicMock()
+        pw_cm.__aenter__ = AsyncMock(return_value=pw)
+        pw_cm.__aexit__ = AsyncMock(return_value=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(agent_mod, "async_playwright", return_value=pw_cm):
+                insp = asyncio.run(
+                    agent_mod.inspect_site_over_cdp(
+                        "http://127.0.0.1:9222",
+                        "https://shop.de",
+                        screenshot_path=Path(tmp) / "shot.png",
+                    )
+                )
+        self.assertTrue(insp["cart"]["in_cart"])
+        self.assertEqual(insp["platform"], "magento")
+        self.assertIsNone(insp["screenshot"])
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ PAGE_SIGNALS_JS = """
   } catch (e) {}
 
   const cloudflareMarkers = [];
-  if (/just a moment|attention required|one more step/i.test(title)) {
+  if (/just a moment|attention required|one more step|nur einen moment|einen moment bitte|sicherheitsprüfung|security check/i.test(title)) {
     cloudflareMarkers.push('title:' + title.trim());
   }
   if (document.querySelector('#challenge-form, #challenge-running, .cf-turnstile, [name="cf-turnstile-response"], .cf-error-details')) {
@@ -100,8 +100,8 @@ PAGE_SIGNALS_JS = """
   ) {
     cloudflareMarkers.push('challenge_script');
   }
-  if (navStatus === 403 && (lower.includes('cloudflare') || lower.includes('cf-ray'))) {
-    cloudflareMarkers.push('http_403_cloudflare');
+  if ((navStatus === 403 || navStatus === 503) && (lower.includes('cloudflare') || lower.includes('cf-ray'))) {
+    cloudflareMarkers.push('http_' + navStatus + '_cloudflare');
   }
 
   let platform = null;
@@ -204,6 +204,7 @@ SCROLL_DELIVERY_FORM_JS = """
 
 _ACTIVE_CDP_URL: str | None = None
 _CURRENT_TARGET_URL: str | None = None
+_PREVIOUS_TARGET_URLS: tuple[str, ...] = ()
 
 
 def ensure_httpx2_brotli_compat() -> None:
@@ -236,11 +237,16 @@ def ensure_httpx2_brotli_compat() -> None:
     decoders.BrotliDecoder.decode = _compat_decode
 
 
-def set_runtime_context(cdp_url: str | None, target_url: str | None) -> None:
+def set_runtime_context(
+    cdp_url: str | None,
+    target_url: str | None,
+    previous_urls: list[str] | tuple[str, ...] | None = None,
+) -> None:
     """Update module-level CDP endpoint and target URL used by custom tools."""
-    global _ACTIVE_CDP_URL, _CURRENT_TARGET_URL
+    global _ACTIVE_CDP_URL, _CURRENT_TARGET_URL, _PREVIOUS_TARGET_URLS
     _ACTIVE_CDP_URL = cdp_url
     _CURRENT_TARGET_URL = target_url
+    _PREVIOUS_TARGET_URLS = tuple(previous_urls or ())
 
 
 def normalize_url(url: str) -> str:
@@ -322,17 +328,32 @@ def load_cookies(cookies_path: str | Path | None) -> list[dict[str, Any]]:
 
     normalized: list[dict[str, Any]] = []
     valid_same_site = {"Strict", "Lax", "None"}
+    allowed_fields = ("name", "value", "url", "domain", "path", "expires", "httpOnly", "secure", "sameSite")
     for cookie in items:
         if not isinstance(cookie, dict) or not cookie.get("name"):
             continue
-        entry = dict(cookie)
+        entry: dict[str, Any] = {}
+        for key in allowed_fields:
+            if key in cookie and cookie[key] is not None:
+                entry[key] = cookie[key]
+        if "expires" not in entry and cookie.get("expirationDate") is not None:
+            try:
+                exp = float(cookie["expirationDate"])
+                if exp > 0:
+                    entry["expires"] = exp
+            except (TypeError, ValueError):
+                pass
         ss = entry.get("sameSite")
         if isinstance(ss, str):
-            cap = ss.capitalize()
-            if cap in valid_same_site:
-                entry["sameSite"] = cap
+            ss_low = ss.strip().lower()
+            if ss_low == "no_restriction":
+                entry["sameSite"] = "None"
             else:
-                entry.pop("sameSite", None)
+                cap = ss_low.capitalize()
+                if cap in valid_same_site:
+                    entry["sameSite"] = cap
+                else:
+                    entry.pop("sameSite", None)
         normalized.append(entry)
     return normalized
 
@@ -401,8 +422,31 @@ def normalize_magento_cart(raw_eval: Any, page_url: str | None = None) -> dict[s
     return result
 
 
-async def _read_cart_from_pages(pages: list[Page], target_url: str | None) -> dict[str, Any]:
+def _select_target_pages(
+    pages: list[Page],
+    target_url: str | None,
+    previous_urls: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[Page], bool]:
+    """Return pages matching target_url, or non-stale HTTP pages after cross-domain redirect."""
     scoped = [p for p in pages if hosts_match(p.url, target_url)]
+    if scoped:
+        return scoped, False
+    prev = [u for u in (previous_urls or ()) if u and not hosts_match(u, target_url)]
+    fallback = [
+        p
+        for p in pages
+        if urlparse(p.url).scheme in ("http", "https")
+        and not any(hosts_match(p.url, u) for u in prev)
+    ]
+    return fallback, bool(fallback)
+
+
+async def _read_cart_from_pages(
+    pages: list[Page],
+    target_url: str | None,
+    previous_urls: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    scoped, _ = _select_target_pages(pages, target_url, previous_urls=previous_urls)
     best = normalize_magento_cart({"found": False})
     for page in scoped:
         try:
@@ -417,13 +461,17 @@ async def _read_cart_from_pages(pages: list[Page], target_url: str | None) -> di
     return best
 
 
-async def read_magento_cart_over_cdp(cdp_url: str, target_url: str | None) -> dict[str, Any]:
+async def read_magento_cart_over_cdp(
+    cdp_url: str,
+    target_url: str | None,
+    previous_urls: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Connect over CDP and read Magento cart state scoped to target_url's host."""
     async with async_playwright() as p:
         cdp_browser = await p.chromium.connect_over_cdp(cdp_url)
         try:
             pages = [page for ctx in cdp_browser.contexts for page in ctx.pages]
-            return await _read_cart_from_pages(pages, target_url)
+            return await _read_cart_from_pages(pages, target_url, previous_urls=previous_urls)
         finally:
             await cdp_browser.close()
 
@@ -450,8 +498,26 @@ async def verify_magento_cart() -> str:
                 "error": "CDP endpoint is not initialized",
             }
         )
-    data = await read_magento_cart_over_cdp(_ACTIVE_CDP_URL, _CURRENT_TARGET_URL)
-    return json.dumps(data, ensure_ascii=False)
+    try:
+        data = await read_magento_cart_over_cdp(
+            _ACTIVE_CDP_URL,
+            _CURRENT_TARGET_URL,
+            previous_urls=_PREVIOUS_TARGET_URLS,
+        )
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps(
+            {
+                "in_cart": False,
+                "summary_count": 0,
+                "items_count": 0,
+                "subtotal": None,
+                "skus": [],
+                "found": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+            ensure_ascii=False,
+        )
 
 
 def build_task_prompt(url: str) -> str:
@@ -477,7 +543,7 @@ def build_task_prompt(url: str) -> str:
         "reappear. If a hard CAPTCHA or mandatory login wall blocks progress, report it as a blocker and finish.\n"
         "3. Add to cart: On a Magento shop, if on a homepage or category listing, open a simple in-stock product page first. On the "
         "product page, select any required options (size, color, pack, etc.) and click 'Add to Cart' / "
-        "'In den Warenkorb'. Wait briefly for the request to complete.\n"
+        "'In den Warenkorb'. Wait ~2 seconds for async cart updates before re-clicking so you do not add duplicate quantities.\n"
         "4. Verify: Call verify_magento_cart as a tool / function call, NOT as Python code. "
         "If the shop is Magento, only proceed to checkout after verify_magento_cart returns in_cart=true "
         "(if still false, check required options/error messages on the page, fix once, and re-verify). "
@@ -485,7 +551,8 @@ def build_task_prompt(url: str) -> str:
         "legitimately return in_cart=false because mage-cache-storage does not exist: report the detected "
         "platform honestly (platform mismatch) and finish with success=false instead of fabricating a Magento cart.\n"
         "5. Checkout: Once verify_magento_cart confirms in_cart=true, open the shopping cart and click "
-        "'Proceed to Checkout' / 'Zur Kasse' / 'Checkout' / 'Kasse'. Reach the step showing the delivery / "
+        "'Proceed to Checkout' / 'Zur Kasse' / 'Checkout' / 'Kasse'. If a login or guest-checkout choice appears, "
+        "choose Guest Checkout ('Als Gast bestellen' / 'Continue as guest' / 'Ohne Registrierung'). Reach the step showing the delivery / "
         "shipping address form (email, name, street, ZIP/postcode, city, country, phone). Do NOT fill out or submit "
         "the form. Scroll the delivery address form cleanly into view, leave the browser on that checkout page, and "
         "finish with success=true.\n\n"
@@ -511,7 +578,7 @@ def score_checkout_candidate(page_url: str, target_url: str, has_delivery_form: 
 
 def make_screenshot_filename(index: int, url: str) -> str:
     host = urlparse(url).hostname or "site"
-    safe_host = re.sub(r"[^a-zA-Z0-9._-]+", "_", host.strip(".")) or "site"
+    safe_host = re.sub(r"[^a-zA-Z0-9._-]+", "_", host.strip(". ")).strip(". ") or "site"
     return f"{index:02d}_{safe_host}.png"
 
 
@@ -525,14 +592,16 @@ def parse_agent_summary(final_text: str | None) -> dict[str, Any]:
             return data
     except ValueError:
         pass
-    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-    if match:
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
         try:
-            data = json.loads(match.group(0))
+            data, _ = decoder.raw_decode(cleaned[idx:])
             if isinstance(data, dict):
                 return data
         except ValueError:
-            pass
+            continue
     return {}
 
 
@@ -592,20 +661,23 @@ async def inspect_site_over_cdp(
     cdp_url: str,
     target_url: str,
     screenshot_path: Path | None = None,
+    previous_urls: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Independently inspect tabs, cart, Cloudflare/platform markers, and capture checkout screenshot."""
     async with async_playwright() as p:
         cdp_browser = await p.chromium.connect_over_cdp(cdp_url)
         try:
             pages = [page for ctx in cdp_browser.contexts for page in ctx.pages]
-            scoped_pages = [page for page in pages if hosts_match(page.url, target_url)]
+            scoped_pages, redirected = _select_target_pages(pages, target_url, previous_urls=previous_urls)
+            eval_target = scoped_pages[0].url if (redirected and scoped_pages) else target_url
 
-            cart = await _read_cart_from_pages(scoped_pages, target_url)
+            cart = await _read_cart_from_pages(scoped_pages, eval_target)
 
+            cookie_urls = list(dict.fromkeys([target_url, *[pg.url for pg in scoped_pages if pg.url.startswith("http")]]))
             cookies: list[dict[str, Any]] = []
             for ctx in cdp_browser.contexts:
                 try:
-                    cookies.extend(await ctx.cookies(target_url))
+                    cookies.extend(await ctx.cookies(cookie_urls))
                 except Exception:
                     pass
 
@@ -627,7 +699,7 @@ async def inspect_site_over_cdp(
                             cloudflare_markers.append(marker)
                     cand_score = score_checkout_candidate(
                         sig.get("url") or page.url,
-                        target_url,
+                        page.url if redirected else target_url,
                         has_delivery_form=bool(sig.get("has_delivery_form")),
                     )
                     if cand_score > best_checkout_score:
@@ -664,8 +736,15 @@ async def inspect_site_over_cdp(
                             await asyncio.sleep(0.4)
                         except Exception:
                             pass
-                        await best_checkout_page.screenshot(path=str(screenshot_path))
-                        saved_screenshot = str(screenshot_path)
+                        try:
+                            await best_checkout_page.screenshot(
+                                path=str(screenshot_path),
+                                timeout=15000,
+                                animations="disabled",
+                            )
+                            saved_screenshot = str(screenshot_path)
+                        except Exception as exc:
+                            log.warning("Checkout screenshot capture failed for %s: %s", target_url, exc)
 
             return {
                 "cart": cart,
@@ -776,6 +855,16 @@ def _is_browser_connection_error(agent_error: str | None, final_result: str | No
     return any(m in combined for m in markers)
 
 
+def _parse_bool_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
 def classify_url_outcome(
     *,
     agent_status: str,
@@ -794,12 +883,13 @@ def classify_url_outcome(
 
     cf_markers = list(inspection.get("cloudflare_markers") or [])
     if "cloudflare" in summary:
-        agent_cf = bool(summary.get("cloudflare"))
+        agent_cf = _parse_bool_flag(summary.get("cloudflare"))
     else:
         agent_cf = bool(
             re.search(
-                r"\b(?:blocked\s+by\s+cloudflare|cloudflare\s+(?:challenge|block|captcha|403|turnstile)|"
-                r"just\s+a\s+moment|attention\s+required)\b",
+                r"\b(?:blocked\s+by\s+cloudflare|cloudflare\s+(?:challenge|block|captcha|403|503|turnstile)|"
+                r"just\s+a\s+moment|attention\s+required|nur\s+einen\s+moment|einen\s+moment\s+bitte|"
+                r"sicherheitsüberprüfung)\b",
                 text_lower,
             )
         )
@@ -816,10 +906,11 @@ def classify_url_outcome(
     if cf_markers:
         return "blocked_cloudflare", platform, True, "; ".join(cf_markers)
 
+    blocker_text = re.sub(r"\b(?:no|without|kein|ohne)\s+captcha\b", " ", text_lower)
     if agent_success is False and re.search(
         r"\b(?:captcha\s+(?:block|wall|challenge|present)|login\s+wall|sign\s+in\s+required|access\s+denied)\b",
-        text_lower,
-    ) and "no captcha" not in text_lower:
+        blocker_text,
+    ):
         return "blocked", platform, False, None
 
     if inspected_platform is None and _is_browser_connection_error(agent_error, final_result):
@@ -983,13 +1074,16 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
 
     screenshot_dir = Path(args.screenshot_dir)
     output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
+    processed_urls: list[str] = []
 
     async with async_playwright() as p:
         session = await _launch_browser_session(p, args)
         try:
+            cdp_ok = True
             for idx, target_url in enumerate(urls, start=1):
-                if idx > 1 and not is_cdp_alive(session["cdp_url"]):
+                if idx > 1 and (not cdp_ok or not is_cdp_alive(session["cdp_url"])):
                     log.warning(
                         "[%d/%d] CDP endpoint %s is unreachable; relaunching browser",
                         idx,
@@ -998,6 +1092,7 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                     )
                     await _close_browser_session(session)
                     session = await _launch_browser_session(p, args, force_free_port=True)
+                    cdp_ok = True
 
                 log.info("[%d/%d] Processing %s (CDP %s)", idx, len(urls), target_url, session["cdp_url"])
 
@@ -1008,7 +1103,7 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                 metrics: dict[str, Any] = {"steps": None, "duration_s": None, "usage": None, "cost_usd": None}
 
                 for attempt in range(1, 3):
-                    set_runtime_context(session["cdp_url"], target_url)
+                    set_runtime_context(session["cdp_url"], target_url, previous_urls=processed_urls)
                     agent = Agent(
                         task=build_task_prompt(target_url),
                         llm=llm,
@@ -1039,9 +1134,8 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                     final_result = attempt_final
                     metrics = _merge_run_metrics(metrics, attempt_metrics)
 
-                    browser_lost = _is_browser_connection_error(attempt_error, attempt_final) or not is_cdp_alive(
-                        session["cdp_url"]
-                    )
+                    cdp_ok = is_cdp_alive(session["cdp_url"])
+                    browser_lost = _is_browser_connection_error(attempt_error, attempt_final) or not cdp_ok
                     if attempt == 1 and browser_lost:
                         log.warning(
                             "[%d/%d] Browser connection dropped on %s; relaunching and retrying once",
@@ -1051,15 +1145,26 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                         )
                         await _close_browser_session(session)
                         session = await _launch_browser_session(p, args, force_free_port=True)
+                        cdp_ok = True
                         continue
                     break
 
                 shot_path = screenshot_dir / make_screenshot_filename(idx, target_url)
-                if is_cdp_alive(session["cdp_url"]):
+                if cdp_ok:
                     try:
-                        inspection = await inspect_site_over_cdp(
-                            session["cdp_url"], target_url, screenshot_path=shot_path
-                        )
+                        try:
+                            inspection = await inspect_site_over_cdp(
+                                session["cdp_url"],
+                                target_url,
+                                screenshot_path=shot_path,
+                                previous_urls=processed_urls,
+                            )
+                        except TypeError:
+                            inspection = await inspect_site_over_cdp(
+                                session["cdp_url"],
+                                target_url,
+                                screenshot_path=shot_path,
+                            )
                     except Exception as exc:
                         log.warning("Post-run CDP inspection failed for %s: %s", target_url, exc)
                         inspection = {
@@ -1078,6 +1183,8 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                         "checkout_reached": False,
                         "screenshot": None,
                     }
+
+                processed_urls.append(target_url)
 
                 status, platform, cf_blocked, cf_marker = classify_url_outcome(
                     agent_status=agent_status,
@@ -1140,6 +1247,20 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", default=".env")
@@ -1166,7 +1287,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model", default=os.environ.get("MAGENTO_MODEL") or None, help="Model override (e.g. deepseek:deepseek-flash).")
     parser.add_argument("--api-key", default=None, help="Override provider API key.")
-    parser.add_argument("--cdp-port", type=int, default=int(os.environ.get("MAGENTO_CDP_PORT", "9222")), help="Chrome DevTools Protocol port.")
+    parser.add_argument("--cdp-port", type=int, default=_env_int("MAGENTO_CDP_PORT", 9222), help="Chrome DevTools Protocol port.")
     parser.add_argument("--profile-dir", default=os.environ.get("MAGENTO_PROFILE_DIR") or None, help="Persistent Chromium user_data_dir.")
     parser.add_argument("--channel", default=os.environ.get("MAGENTO_CHANNEL") or None, help="Browser channel (e.g. chrome, msedge).")
     parser.add_argument("--executable-path", default=os.environ.get("MAGENTO_EXECUTABLE_PATH") or None, help="Path to Chromium-based executable.")
@@ -1175,8 +1296,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--user-agent", default=os.environ.get("MAGENTO_USER_AGENT", DEFAULT_USER_AGENT), help="Custom User-Agent header.")
     parser.add_argument("--cookies", default=os.environ.get("MAGENTO_COOKIES") or None, help="Path to JSON file with Playwright cookies.")
     parser.add_argument("--stealth-js", action=argparse.BooleanOptionalAction, default=_env_bool("MAGENTO_STEALTH_JS", True), help="Inject navigator stealth init script.")
-    parser.add_argument("--max-steps", type=int, default=int(os.environ.get("MAGENTO_MAX_STEPS", "35")), help="Maximum agent steps per URL.")
-    parser.add_argument("--timeout", type=float, default=float(os.environ.get("MAGENTO_TIMEOUT", "300")), help="Per-URL timeout in seconds.")
+    parser.add_argument("--max-steps", type=int, default=_env_int("MAGENTO_MAX_STEPS", 35), help="Maximum agent steps per URL.")
+    parser.add_argument("--timeout", type=float, default=_env_float("MAGENTO_TIMEOUT", 300.0), help="Per-URL timeout in seconds.")
     parser.add_argument("--stop-on-success", action=argparse.BooleanOptionalAction, default=_env_bool("MAGENTO_STOP_ON_SUCCESS", False), help="Stop after first verified cart.")
     parser.add_argument("--screenshot-dir", default=os.environ.get("MAGENTO_SCREENSHOT_DIR", "checkout_screenshots"), help="Directory for checkout screenshots.")
     parser.add_argument("--output", default=os.environ.get("MAGENTO_OUTPUT", "results.json"), help="Output JSON results file.")
@@ -1187,7 +1308,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.balance:
-        data = fetch_deepseek_balance(args.api_key)
+        try:
+            data = fetch_deepseek_balance(args.api_key)
+        except Exception as exc:
+            log.error("Failed to fetch DeepSeek balance: %s", exc)
+            return 1
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
     asyncio.run(run_batch(args))

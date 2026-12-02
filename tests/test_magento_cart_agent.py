@@ -254,6 +254,20 @@ class TestMagentoCartAgent(unittest.TestCase):
         self.assertEqual(plat, "shopify")
         self.assertFalse(cf)
 
+    def test_extract_run_metrics(self):
+        res = MagicMock(
+            steps=14,
+            duration_s=52.34,
+            cost_usd=0.004215,
+            usage={"input": 12000, "output": 850, "cache_read": 9000, "cache_write": 0, "requests": 14},
+        )
+        m = agent_mod._extract_run_metrics(res)
+        self.assertEqual(m["steps"], 14)
+        self.assertEqual(m["duration_s"], 52.3)
+        self.assertEqual(m["cost_usd"], 0.004215)
+        self.assertEqual(m["usage"]["input"], 12000)
+        self.assertEqual(m["usage"]["cache_read"], 9000)
+
 
 if __name__ == "__main__":
     unittest.main()

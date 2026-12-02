@@ -41,6 +41,9 @@ python magento_cart_agent.py --urls urls.txt --channel msedge
 
 # Run headless with custom limits, proxy, cookies, or output file
 python magento_cart_agent.py --urls urls.txt --headless --max-steps 35 --timeout 240 --output results.json
+
+# Check remaining DeepSeek balance (0 LLM tokens used)
+python magento_cart_agent.py --balance
 ```
 
 Important CLI flags (mirrored via `MAGENTO_*` environment variables and `.env`):
@@ -50,12 +53,12 @@ Important CLI flags (mirrored via `MAGENTO_*` environment variables and `.env`):
 - `--cdp-port` (`MAGENTO_CDP_PORT`, default `9222`) — Chromium remote debugging port
 - `--profile-dir` / `--channel` / `--executable-path` / `--headless`
 - `--proxy` (`scheme://[user:pass@]host[:port]`) / `--user-agent` / `--cookies` / `--stealth-js` / `--no-stealth-js`
-- `--max-steps` / `--timeout` / `--stop-on-success` / `--screenshot-dir` / `--output`
+- `--max-steps` / `--timeout` / `--stop-on-success` / `--screenshot-dir` / `--output` / `--balance`
 
 ## Output
 
 - `checkout_screenshots/<NN>_<domain>.png` — viewport screenshot of the delivery/shipping address form for each verified Magento cart
-- `results.json` — per-URL status (`ok`, `ok_no_checkout`, `blocked_cloudflare`, `blocked`, `platform_mismatch`, `failed`), detected `platform`, `cloudflare` flag/markers, ground-truth `cart`, `agent_success`, `final_result`, and `screenshot` path
+- `results.json` — per-URL status (`ok`, `ok_no_checkout`, `blocked_cloudflare`, `blocked`, `platform_mismatch`, `failed`), detected `platform`, `cloudflare` flag/markers, ground-truth `cart`, `agent_success`, `final_result`, `screenshot`, plus `steps`, `duration_s`, `usage`, and `cost_usd`
 
 ## Tests
 

@@ -736,6 +736,40 @@ def classify_url_outcome(
     return "failed", platform, False, None
 
 
+def fetch_deepseek_balance(api_key: str | None = None) -> dict[str, Any]:
+    """Query DeepSeek /user/balance without consuming LLM tokens."""
+    key = (api_key or os.environ.get("DEEPSEEK_API_KEY", "")).strip()
+    if not key:
+        raise ValueError("DEEPSEEK_API_KEY is not set")
+    req = urllib.request.Request(
+        "https://api.deepseek.com/user/balance",
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _extract_run_metrics(res: Any) -> dict[str, Any]:
+    steps = res.steps if isinstance(getattr(res, "steps", None), int) else None
+    raw_dur = getattr(res, "duration_s", None)
+    duration_s = round(float(raw_dur), 1) if isinstance(raw_dur, (int, float)) else None
+    raw_cost = getattr(res, "cost_usd", None)
+    cost_usd = round(float(raw_cost), 6) if isinstance(raw_cost, (int, float)) else None
+    raw_usage = getattr(res, "usage", None)
+    usage: dict[str, int] = {}
+    if isinstance(raw_usage, dict):
+        for k in ("input", "output", "cache_read", "cache_write", "requests"):
+            v = raw_usage.get(k)
+            if isinstance(v, (int, float)):
+                usage[k] = int(v)
+    return {
+        "steps": steps,
+        "duration_s": duration_s,
+        "usage": usage or None,
+        "cost_usd": cost_usd,
+    }
+
+
 async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
     ensure_httpx2_brotli_compat()
     urls = load_urls(args.urls)
@@ -806,12 +840,14 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                 agent_status = "error"
                 agent_success: bool | None = None
                 final_result: str | None = None
+                metrics: dict[str, Any] = {"steps": None, "duration_s": None, "usage": None, "cost_usd": None}
                 try:
                     res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
                     agent_status = res.status
                     agent_success = res.success
                     agent_error = res.error
                     final_result = res.final_result()
+                    metrics = _extract_run_metrics(res)
                 except Exception as exc:
                     agent_error = f"{type(exc).__name__}: {exc}"
                     log.exception("Agent run failed for %s", target_url)
@@ -849,18 +885,27 @@ async def run_batch(args: argparse.Namespace) -> list[dict[str, Any]]:
                     "final_result": final_result,
                     "cart": inspection["cart"],
                     "screenshot": inspection["screenshot"],
+                    "steps": metrics["steps"],
+                    "duration_s": metrics["duration_s"],
+                    "usage": metrics["usage"],
+                    "cost_usd": metrics["cost_usd"],
                 }
                 results.append(record)
                 output_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
+                usage_info = metrics["usage"] or {}
                 log.info(
-                    "[%d/%d] %s -> status=%s platform=%s in_cart=%s screenshot=%s",
+                    "[%d/%d] %s -> status=%s platform=%s in_cart=%s steps=%s in_tok=%s out_tok=%s cost=$%s screenshot=%s",
                     idx,
                     len(urls),
                     target_url,
                     status,
                     platform,
                     inspection["cart"]["in_cart"],
+                    metrics["steps"],
+                    usage_info.get("input"),
+                    usage_info.get("output"),
+                    metrics["cost_usd"],
                     inspection["screenshot"],
                 )
 
@@ -932,11 +977,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stop-on-success", action=argparse.BooleanOptionalAction, default=_env_bool("MAGENTO_STOP_ON_SUCCESS", False), help="Stop after first verified cart.")
     parser.add_argument("--screenshot-dir", default=os.environ.get("MAGENTO_SCREENSHOT_DIR", "checkout_screenshots"), help="Directory for checkout screenshots.")
     parser.add_argument("--output", default=os.environ.get("MAGENTO_OUTPUT", "results.json"), help="Output JSON results file.")
+    parser.add_argument("--balance", action="store_true", help="Print DeepSeek API balance and exit without running sites.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.balance:
+        data = fetch_deepseek_balance(args.api_key)
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
     asyncio.run(run_batch(args))
     return 0
 

@@ -143,10 +143,10 @@ PAGE_SIGNALS_JS = """
 
   const hasDeliveryForm = Boolean(
     document.querySelector(
-      'input[name="street[0]"], input[name="postcode"], input[name="city"], ' +
-      '#shipping-new-address-form, #co-shipping-form, #checkout-step-shipping, ' +
+      '#checkout-step-shipping, #co-shipping-form, #shipping-new-address-form, ' +
       '.checkout-shipping-address, form[data-role="email-with-possible-login"], ' +
-      'input[name="shipping_address[street]"], input[autocomplete="shipping street-address"]'
+      'input[name="street[0]"], input[name="shipping_address[street]"], ' +
+      'input[autocomplete="shipping street-address"]'
     )
   );
 
@@ -973,7 +973,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cookies", default=os.environ.get("MAGENTO_COOKIES") or None, help="Path to JSON file with Playwright cookies.")
     parser.add_argument("--stealth-js", action=argparse.BooleanOptionalAction, default=_env_bool("MAGENTO_STEALTH_JS", True), help="Inject navigator stealth init script.")
     parser.add_argument("--max-steps", type=int, default=int(os.environ.get("MAGENTO_MAX_STEPS", "35")), help="Maximum agent steps per URL.")
-    parser.add_argument("--timeout", type=float, default=float(os.environ.get("MAGENTO_TIMEOUT", "240")), help="Per-URL timeout in seconds.")
+    parser.add_argument("--timeout", type=float, default=float(os.environ.get("MAGENTO_TIMEOUT", "300")), help="Per-URL timeout in seconds.")
     parser.add_argument("--stop-on-success", action=argparse.BooleanOptionalAction, default=_env_bool("MAGENTO_STOP_ON_SUCCESS", False), help="Stop after first verified cart.")
     parser.add_argument("--screenshot-dir", default=os.environ.get("MAGENTO_SCREENSHOT_DIR", "checkout_screenshots"), help="Directory for checkout screenshots.")
     parser.add_argument("--output", default=os.environ.get("MAGENTO_OUTPUT", "results.json"), help="Output JSON results file.")

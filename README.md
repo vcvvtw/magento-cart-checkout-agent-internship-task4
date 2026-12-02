@@ -40,7 +40,7 @@ python magento_cart_agent.py --urls urls.txt --channel chrome
 python magento_cart_agent.py --urls urls.txt --channel msedge
 
 # Run headless with custom limits, proxy, cookies, or output file
-python magento_cart_agent.py --urls urls.txt --headless --max-steps 35 --timeout 240 --output results.json
+python magento_cart_agent.py --urls urls.txt --headless --max-steps 35 --timeout 300 --output results.json
 
 # Check remaining DeepSeek balance (0 LLM tokens used)
 python magento_cart_agent.py --balance

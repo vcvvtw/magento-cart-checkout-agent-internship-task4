@@ -254,6 +254,27 @@ class TestMagentoCartAgent(unittest.TestCase):
         self.assertEqual(plat, "shopify")
         self.assertFalse(cf)
 
+    def test_classify_outcome_cart_only_without_checkout_marks_ok_no_checkout(self):
+        status, platform, cf, _ = agent_mod.classify_url_outcome(
+            agent_status="completed",
+            agent_success=False,
+            agent_error=None,
+            final_result='{"platform": "magento", "checkout_reached": false}',
+            inspection={
+                "cart": agent_mod.normalize_magento_cart(
+                    {"found": True, "cart": {"summary_count": 1, "items": [{"sku": "2567306"}], "subtotalAmount": 67.86}},
+                    page_url="https://rupp-onlineshop.de/checkout/cart/",
+                ),
+                "platform": "magento",
+                "cloudflare_markers": [],
+                "checkout_reached": False,
+                "screenshot": "checkout_screenshots/01_rupp-onlineshop.de.png",
+            },
+        )
+        self.assertEqual(status, "ok_no_checkout")
+        self.assertEqual(platform, "magento")
+        self.assertFalse(cf)
+
     def test_extract_run_metrics(self):
         res = MagicMock(
             steps=14,
